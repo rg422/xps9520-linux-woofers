@@ -70,6 +70,20 @@ sh tools/verify_kernel.sh
 This plays 6 s of 100 Hz and reads both amps during and after playback. Expect `0x02 = 00` while
 playing and `02` afterwards.
 
+## Speaker tuning (EasyEffects)
+
+The woofers now get the full-range signal. [`easyeffects/XPS 15 Woofers.json`](easyeffects/)
+is a preset measured against a Windows (Waves MaxxAudio) sweep of the same laptop. It gets
+within ~2 dB of Windows from 200 Hz to 8 kHz, with a 100 Hz high-pass to protect the woofers
+and less bass boost than Waves, since there is no speaker protection here. Install:
+
+```sh
+cp "easyeffects/XPS 15 Woofers.json" ~/.local/share/easyeffects/output/
+easyeffects -l "XPS 15 Woofers"
+```
+
+![Response vs Windows](docs/response-2026-12-11.png)
+
 ## Caveats
 
 - **No speaker protection:** Windows runs TI's speaker-protection algorithm. Linux doesn't. The

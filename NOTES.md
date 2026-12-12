@@ -105,12 +105,38 @@ this kernel it stands down and on any other kernel it keeps the woofers working.
 
 Verify with `sh tools/verify_kernel.sh` (reads the amps mid-tone and after close).
 
+## Speaker tuning (2026-12-11)
+
+Sweeps with `tools/measure_pw.py` (20 Hz–20 kHz ESS, −20 dBFS, built-in mic at volume 0.3 /
+boost 0, speaker sink at 0.673 = Windows' −10.3 dB) compared with the kit's
+`win_maxxaudio_on` run, both normalised at 1 kHz. Plot: `docs/response-2026-12-11.png`.
+
+- **Raw Linux, woofers on:** about 20 dB less than Windows at 120–200 Hz, where Waves adds a
+  ~+18 dB hump (safe on Windows only because of TI's speaker protection). A strong resonance
+  at 600–900 Hz (+12 dB at ~750 Hz), more 400–550 Hz than Windows (Waves scoops it), and
+  5–8 dB less above 3 kHz.
+- **Why the old preset sounded boomy:** its bass enhancer added harmonics into the
+  already-heavy low mids, on top of the boxy 400–900 Hz region. Bass below 200 Hz was not
+  excessive.
+- **The −8 dBFS sweep clipped the mic at 30–110 Hz** (woofers shaking the chassis), so only
+  −20 dBFS is used. Below ~90 Hz, mic readings are background-noise limited (the fan).
+- **New preset `easyeffects/XPS 15 Woofers.json`** (EasyEffects 8.1). Chain: equalizer,
+  multiband compressor (band below 250 Hz only: −24 dB, 4:1), limiter (+5 in, −1 threshold).
+  EQ: input −8 dB; high-pass 100 Hz ×2 (24 dB/oct, protects the woofers); bells +6 @145 Q1.4,
+  −7 @460 Q1.8, −5 @780 Q2.5, +3 @1.4k Q2, −6 @3.1k Q2.5, +4.5 @12k Q1; high shelf +3.5 @4.5k.
+- **Checked:** a digital loopback sweep (`--capture-sink`, recording the speaker sink's
+  monitor) matches the designed EQ within ~2 dB; the high-pass gives −27 dB at 45 Hz.
+- **Result:** within ~2 dB of Windows from 200 Hz to 8 kHz. Bass at 130–200 Hz is +5 dB over
+  raw, still ~15 dB below Windows on purpose. Treble above 8 kHz is ~5 dB below Waves' lift.
+- **Limit:** the tweeter pin (0x14) and the woofer amps get the same DAC (0x02), so there's
+  no real crossover: any bass boost also reaches the tweeters.
+
 ## Next
 
-- Retune EasyEffects with sweeps (`tools/measure_pw.py`, the kit's `analyze.py` vs
-  `win_maxxaudio_on`): the woofers now get the full-range signal, with no crossover and no TI
-  speaker protection on Linux. It sounds a little boomy.
-- Upstream: the patch is close to submittable (would need a Signed-off-by and a tested
+- Optional: give pin 0x17 (woofers) its own DAC (0x03) and expose 4 channels, so the tweeters
+  can be high-passed and the woofers low-passed separately. That would allow more bass without
+  tweeter distortion.
+- Upstream: the patch is close to submittable (needs a Signed-off-by and a tested
   resume/headphone path).
 
 ## Tools
