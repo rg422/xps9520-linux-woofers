@@ -91,5 +91,6 @@ playing and `02` afterwards.
 
 ## License
 
-The files under `kernel/src` and `kernel/orig` come from the Linux kernel and are GPL-2.0
-(see their SPDX headers). So is the patch.
+Everything in this repo is [MIT](LICENSE), except the kernel code: the files under
+`kernel/src` and `kernel/orig` come from the Linux kernel and stay GPL-2.0 (see their SPDX
+headers), and so does [the patch](kernel/alc289-dell-tas2770.patch) to them.
