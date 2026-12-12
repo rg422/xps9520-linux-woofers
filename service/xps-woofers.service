@@ -1,0 +1,21 @@
+[Unit]
+Description=Keep the Dell XPS 15 9520 woofer amps (TI TAS2770) playing
+Documentation=file:///usr/local/lib/xps-woofers/README
+After=sound.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/xps-woofers/woofer_daemon.py
+Restart=on-failure
+RestartSec=2
+# It only needs the codec's hwdep device and /proc/asound.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_DAC_OVERRIDE
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,336 @@
+--- a/sound/hda/codecs/realtek/alc269.c	2026-12-11 21:42:01.184699654 -0800
++++ b/sound/hda/codecs/realtek/alc269.c	2026-12-11 21:43:11.894629565 -0800
+@@ -2089,6 +2089,295 @@ static void alc298_fixup_lg_gram_style_1
+ 		alc298_lg_gram_style_init_amps(codec);
+ }
+ 
++/*
++ * Dell XPS 15 9520 (1028:0b19): the two woofers are driven by TI TAS2770 smart amps at
++ * I2C addresses 0x41 (left) and 0x42 (right). They are not described in ACPI. They sit
++ * behind the ALC289's own I2C master, which is driven through vendor coefficients, and
++ * they get their audio as I2S from pin 0x17 (the "Bass Speaker" pin). The register
++ * values below are what Dell's Windows Realtek driver sends.
++ *
++ * The amps shut themselves down when the I2S clock stops (codec idle) and do not
++ * restart when it comes back, so they are switched on for each playback stream and
++ * checked again while it runs.
++ *
++ * Only one such codec can exist in a machine, so the state is kept in a single static.
++ */
++#define ALC289_I2C_SLAVE	0x24
++#define ALC289_I2C_REG		0x26
++#define ALC289_I2C_WDATA	0x28
++#define ALC289_I2C_CTRL		0x29
++#define ALC289_I2C_RDATA	0x2b
++#define ALC289_I2C_CTRL_WRITE	0xb020	/* 8-bit register address, go */
++#define ALC289_I2C_CTRL_READ	0xb030	/* ... plus read */
++#define ALC289_I2C_BUSY		BIT(14)
++#define ALC289_GET_DIGI_CONVERT_3	0xf3e
++
++#define TAS2770_PWR_CTRL	0x02
++#define TAS2770_PWR_MODE_MASK	0x03
++#define TAS2770_PWR_ACTIVE	0x00
++#define TAS2770_PWR_MUTE	0x01
++#define TAS2770_PWR_SHUTDOWN	0x02
++#define TAS2770_TDM_CFG2	0x0c
++#define TAS2770_TDM_CFG5	0x0f
++#define TAS2770_TDM_CFG6	0x10
++#define TAS2770_SEQ_DELAY	0xff	/* pseudo register: sleep for <val> ms */
++
++struct alc289_tas2770_amp {
++	u8 addr;
++	u8 tdm_cfg2;	/* RX slot select; also tells whether the amp is still programmed */
++	u8 vsns_slot;
++	u8 isns_slot;
++};
++
++static const struct alc289_tas2770_amp alc289_tas2770_amps[] = {
++	{ 0x41, 0x1a, 0x42, 0x40 },	/* left channel, V/I sense in slots 2/0 */
++	{ 0x42, 0x2a, 0x46, 0x44 },	/* right channel, V/I sense in slots 6/4 */
++};
++
++/* before the per-amp TDM registers */
++static const u8 alc289_tas2770_init_head[][2] = {
++	{ TAS2770_SEQ_DELAY, 3 },
++	{ 0x00, 0x00 },			/* page 0 */
++	{ 0x7f, 0x00 },			/* book 0 */
++	{ 0x01, 0x01 },			/* software reset */
++	{ TAS2770_SEQ_DELAY, 1 },
++	{ 0x3c, 0x11 },
++};
++
++/* after the per-amp TDM registers */
++static const u8 alc289_tas2770_init_tail[][2] = {
++	{ 0x03, 0x09 },			/* amplifier level, as on Windows */
++	{ 0x1c, 0x4c }, { 0x1d, 0x4e }, { 0x1b, 0x01 }, { 0x19, 0x25 },
++	{ 0x18, 0x37 }, { 0x1a, 0x40 }, { 0x16, 0x76 }, { 0x17, 0x10 },
++	{ 0x15, 0x15 }, { 0x07, 0x86 },
++	{ TAS2770_PWR_CTRL, TAS2770_PWR_MUTE },
++};
++
++static const unsigned int alc289_tas2770_check_ms[] = { 20, 100, 500 };
++#define ALC289_TAS2770_CHECK_PERIOD_MS	3000
++
++static struct {
++	struct hda_codec *codec;
++	struct delayed_work work;
++	struct mutex lock;	/* serialises the playback hook across PCMs */
++	unsigned int open_count;
++	unsigned int checks;
++} alc289_tas2770;
++
++static void alc289_raw_coef_write(struct hda_codec *codec, unsigned int idx,
++				  unsigned int val)
++{
++	snd_hda_codec_write(codec, 0x20, 0, AC_VERB_SET_COEF_INDEX, idx);
++	snd_hda_codec_write(codec, 0x20, 0, AC_VERB_SET_PROC_COEF, val);
++}
++
++static unsigned int alc289_raw_coef_read(struct hda_codec *codec, unsigned int idx)
++{
++	snd_hda_codec_write(codec, 0x20, 0, AC_VERB_SET_COEF_INDEX, idx);
++	return snd_hda_codec_read(codec, 0x20, 0, AC_VERB_GET_PROC_COEF, 0);
++}
++
++static int alc289_i2c_wait(struct hda_codec *codec)
++{
++	int i;
++
++	for (i = 0; i < 100; i++) {
++		if (!(alc289_raw_coef_read(codec, ALC289_I2C_CTRL) & ALC289_I2C_BUSY))
++			return 0;
++		usleep_range(200, 400);
++	}
++	return -ETIMEDOUT;
++}
++
++/* One transfer on the ALC289's I2C master. Returns the byte read, 0, or -errno. */
++static int alc289_i2c_xfer(struct hda_codec *codec, u8 addr, u8 reg, u8 val, bool read)
++{
++	unsigned int dc3;
++	int ret;
++
++	guard(coef_mutex)(codec);
++	/* the Windows driver brackets every transfer with this */
++	dc3 = snd_hda_codec_read(codec, 0x06, 0, ALC289_GET_DIGI_CONVERT_3, 0) & 0xff;
++	snd_hda_codec_write(codec, 0x06, 0, AC_VERB_SET_DIGI_CONVERT_3, 0x80);
++	alc289_raw_coef_write(codec, ALC289_I2C_SLAVE, addr);
++	ret = alc289_i2c_wait(codec);
++	if (!ret) {
++		if (!read)
++			alc289_raw_coef_write(codec, ALC289_I2C_WDATA, val);
++		alc289_raw_coef_write(codec, ALC289_I2C_REG, reg);
++		alc289_raw_coef_write(codec, ALC289_I2C_CTRL,
++				      read ? ALC289_I2C_CTRL_READ : ALC289_I2C_CTRL_WRITE);
++		ret = alc289_i2c_wait(codec);
++	}
++	if (!ret && read)
++		ret = alc289_raw_coef_read(codec, ALC289_I2C_RDATA) & 0xff;
++	snd_hda_codec_write(codec, 0x06, 0, AC_VERB_SET_DIGI_CONVERT_3, dc3);
++	return ret;
++}
++
++static int alc289_tas2770_read(struct hda_codec *codec, u8 addr, u8 reg)
++{
++	return alc289_i2c_xfer(codec, addr, reg, 0, true);
++}
++
++static int alc289_tas2770_write(struct hda_codec *codec, u8 addr, u8 reg, u8 val)
++{
++	return alc289_i2c_xfer(codec, addr, reg, val, false);
++}
++
++static int alc289_tas2770_run_seq(struct hda_codec *codec, u8 addr,
++				  const u8 (*seq)[2], int len)
++{
++	int i, err;
++
++	for (i = 0; i < len; i++) {
++		if (seq[i][0] == TAS2770_SEQ_DELAY) {
++			msleep(seq[i][1]);
++			continue;
++		}
++		err = alc289_tas2770_write(codec, addr, seq[i][0], seq[i][1]);
++		if (err < 0)
++			return err;
++	}
++	return 0;
++}
++
++/* Program any amp that lost its registers (boot, system suspend). Leaves it muted. */
++static void alc289_tas2770_program(struct hda_codec *codec)
++{
++	const struct alc289_tas2770_amp *amp;
++	int i, err;
++
++	for (i = 0; i < ARRAY_SIZE(alc289_tas2770_amps); i++) {
++		amp = &alc289_tas2770_amps[i];
++		if (alc289_tas2770_read(codec, amp->addr, TAS2770_TDM_CFG2) == amp->tdm_cfg2)
++			continue;
++		err = alc289_tas2770_run_seq(codec, amp->addr, alc289_tas2770_init_head,
++					     ARRAY_SIZE(alc289_tas2770_init_head));
++		if (!err)
++			err = alc289_tas2770_write(codec, amp->addr, TAS2770_TDM_CFG2,
++						   amp->tdm_cfg2);
++		if (!err)
++			err = alc289_tas2770_write(codec, amp->addr, TAS2770_TDM_CFG5,
++						   amp->vsns_slot);
++		if (!err)
++			err = alc289_tas2770_write(codec, amp->addr, TAS2770_TDM_CFG6,
++						   amp->isns_slot);
++		if (!err)
++			err = alc289_tas2770_run_seq(codec, amp->addr, alc289_tas2770_init_tail,
++						     ARRAY_SIZE(alc289_tas2770_init_tail));
++		if (err)
++			codec_warn(codec, "TAS2770 0x%02x: init failed (%d)\n", amp->addr, err);
++		else
++			codec_dbg(codec, "TAS2770 0x%02x: initialized\n", amp->addr);
++	}
++}
++
++/* Make sure both amps are active; returns how many had to be switched on. */
++static int alc289_tas2770_ensure_active(struct hda_codec *codec)
++{
++	const struct alc289_tas2770_amp *amp;
++	int i, pwr, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(alc289_tas2770_amps); i++) {
++		amp = &alc289_tas2770_amps[i];
++		pwr = alc289_tas2770_read(codec, amp->addr, TAS2770_PWR_CTRL);
++		if (pwr < 0 || (pwr & TAS2770_PWR_MODE_MASK) == TAS2770_PWR_ACTIVE)
++			continue;
++		alc289_tas2770_write(codec, amp->addr, TAS2770_PWR_CTRL,
++				     (pwr & ~TAS2770_PWR_MODE_MASK) | TAS2770_PWR_ACTIVE);
++		n++;
++	}
++	return n;
++}
++
++static void alc289_tas2770_shutdown(struct hda_codec *codec)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(alc289_tas2770_amps); i++)
++		alc289_tas2770_write(codec, alc289_tas2770_amps[i].addr, TAS2770_PWR_CTRL,
++				     TAS2770_PWR_MUTE);
++	usleep_range(1000, 2000);
++	for (i = 0; i < ARRAY_SIZE(alc289_tas2770_amps); i++)
++		alc289_tas2770_write(codec, alc289_tas2770_amps[i].addr, TAS2770_PWR_CTRL,
++				     TAS2770_PWR_SHUTDOWN);
++}
++
++/* No I2S clock reaches the amps while pin 0x17 is disabled (e.g. headphones in). */
++static bool alc289_tas2770_pin_enabled(struct hda_codec *codec)
++{
++	return snd_hda_codec_read(codec, 0x17, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0) &
++		PIN_OUT;
++}
++
++static void alc289_tas2770_check_work(struct work_struct *work)
++{
++	struct hda_codec *codec = alc289_tas2770.codec;
++	unsigned int delay;
++	int n;
++
++	if (alc289_tas2770_pin_enabled(codec)) {
++		n = alc289_tas2770_ensure_active(codec);
++		if (n)
++			codec_dbg(codec, "TAS2770: re-activated %d amp(s)\n", n);
++	}
++	if (alc289_tas2770.checks < ARRAY_SIZE(alc289_tas2770_check_ms))
++		delay = alc289_tas2770_check_ms[alc289_tas2770.checks++];
++	else
++		delay = ALC289_TAS2770_CHECK_PERIOD_MS;
++	queue_delayed_work(system_percpu_wq, &alc289_tas2770.work, msecs_to_jiffies(delay));
++}
++
++static void alc289_tas2770_playback_hook(struct hda_pcm_stream *hinfo,
++					 struct hda_codec *codec,
++					 struct snd_pcm_substream *substream,
++					 int action)
++{
++	guard(mutex)(&alc289_tas2770.lock);
++	switch (action) {
++	case HDA_GEN_PCM_ACT_OPEN:
++		alc289_tas2770.open_count++;
++		break;
++	case HDA_GEN_PCM_ACT_PREPARE:
++		alc289_tas2770_program(codec);
++		if (alc289_tas2770_pin_enabled(codec))
++			alc289_tas2770_ensure_active(codec);
++		alc289_tas2770.checks = 0;
++		mod_delayed_work(system_percpu_wq, &alc289_tas2770.work,
++				 msecs_to_jiffies(alc289_tas2770_check_ms[0]));
++		break;
++	case HDA_GEN_PCM_ACT_CLOSE:
++		if (alc289_tas2770.open_count && --alc289_tas2770.open_count)
++			break;
++		cancel_delayed_work_sync(&alc289_tas2770.work);
++		alc289_tas2770_shutdown(codec);
++		break;
++	}
++}
++
++static void alc289_fixup_dell_tas2770(struct hda_codec *codec,
++				      const struct hda_fixup *fix, int action)
++{
++	struct alc_spec *spec = codec->spec;
++
++	switch (action) {
++	case HDA_FIXUP_ACT_PRE_PROBE:
++		alc289_tas2770.codec = codec;
++		alc289_tas2770.open_count = 0;
++		mutex_init(&alc289_tas2770.lock);
++		INIT_DELAYED_WORK(&alc289_tas2770.work, alc289_tas2770_check_work);
++		spec->gen.pcm_playback_hook = alc289_tas2770_playback_hook;
++		break;
++	case HDA_FIXUP_ACT_INIT:	/* probe and every resume */
++		alc289_tas2770_program(codec);
++		break;
++	case HDA_FIXUP_ACT_FREE:
++		cancel_delayed_work_sync(&alc289_tas2770.work);
++		break;
++	}
++}
++
+ static void gpio2_mic_hotkey_event(struct hda_codec *codec,
+ 				   struct hda_jack_callback *event)
+ {
+@@ -4046,6 +4335,7 @@ enum {
+ 	ALC289_FIXUP_DELL_SPK1,
+ 	ALC289_FIXUP_DELL_SPK2,
+ 	ALC289_FIXUP_DUAL_SPK,
++	ALC289_FIXUP_DELL_TAS2770,
+ 	ALC289_FIXUP_RTK_AMP_DUAL_SPK,
+ 	ALC294_FIXUP_SPK2_TO_DAC1,
+ 	ALC294_FIXUP_ASUS_DUAL_SPK,
+@@ -5668,6 +5958,12 @@ static const struct hda_fixup alc269_fix
+ 		.chained = true,
+ 		.chain_id = ALC289_FIXUP_DELL_SPK2
+ 	},
++	[ALC289_FIXUP_DELL_TAS2770] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc289_fixup_dell_tas2770,
++		.chained = true,
++		.chain_id = ALC289_FIXUP_DUAL_SPK
++	},
+ 	[ALC289_FIXUP_RTK_AMP_DUAL_SPK] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc285_fixup_speaker2_to_dac1,
+@@ -7016,7 +7312,7 @@ static const struct hda_quirk alc269_fix
+ 	SND_PCI_QUIRK(0x1028, 0x0a62, "Dell Precision 5560", ALC289_FIXUP_DUAL_SPK),
+ 	SND_PCI_QUIRK(0x1028, 0x0a9d, "Dell Latitude 5430", ALC269_FIXUP_DELL4_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1028, 0x0a9e, "Dell Latitude 5430", ALC269_FIXUP_DELL4_MIC_NO_PRESENCE),
+-	SND_PCI_QUIRK(0x1028, 0x0b19, "Dell XPS 15 9520", ALC289_FIXUP_DUAL_SPK),
++	SND_PCI_QUIRK(0x1028, 0x0b19, "Dell XPS 15 9520", ALC289_FIXUP_DELL_TAS2770),
+ 	SND_PCI_QUIRK(0x1028, 0x0b1a, "Dell Precision 5570", ALC289_FIXUP_DUAL_SPK),
+ 	SND_PCI_QUIRK(0x1028, 0x0b27, "Dell", ALC245_FIXUP_CS35L41_SPI_2),
+ 	SND_PCI_QUIRK(0x1028, 0x0b28, "Dell", ALC245_FIXUP_CS35L41_SPI_2),
+@@ -8237,6 +8533,7 @@ static const struct hda_model_fixup alc2
+ 	{.id = ALC293_FIXUP_LENOVO_SPK_NOISE, .name = "lenovo-spk-noise"},
+ 	{.id = ALC233_FIXUP_LENOVO_LINE2_MIC_HOTKEY, .name = "lenovo-hotkey"},
+ 	{.id = ALC255_FIXUP_DELL_SPK_NOISE, .name = "dell-spk-noise"},
++	{.id = ALC289_FIXUP_DELL_TAS2770, .name = "dell-tas2770"},
+ 	{.id = ALC225_FIXUP_DELL1_MIC_NO_PRESENCE, .name = "alc225-dell1"},
+ 	{.id = ALC295_FIXUP_DISABLE_DAC3, .name = "alc295-disable-dac3"},
+ 	{.id = ALC285_FIXUP_SPEAKER2_TO_DAC1, .name = "alc285-speaker2-to-dac1"},

@@ -1,0 +1,5 @@
+# Out-of-tree build of just the ALC269-family codec driver (snd-hda-codec-alc269.ko).
+# The other modules (snd-hda-codec-realtek-lib etc.) stay the distribution's.
+obj-m := snd-hda-codec-alc269.o
+snd-hda-codec-alc269-y := alc269.o
+ccflags-y += -I$(src)/../../common
